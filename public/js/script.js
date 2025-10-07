@@ -3,12 +3,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const previousBtn = document.getElementById('previous-btn');
     const nextBtn = document.getElementById('next-btn');
     const rebootBtn = document.getElementById('reboot-btn');
-    
+
     // Add click event listeners
     previousBtn.addEventListener('click', () => {
         sendCommand('previous');
     });
-    
+
     nextBtn.addEventListener('click', () => {
         sendCommand('next');
     });
@@ -17,7 +17,7 @@ document.addEventListener('DOMContentLoaded', () => {
     rebootBtn.addEventListener('click', () => {
         sendRebootCommand();
     });
-    
+
     // Function to send commands to the server
     async function sendCommand(action) {
         // Show loading state
@@ -25,12 +25,12 @@ document.addEventListener('DOMContentLoaded', () => {
         const originalText = button.textContent;
         button.setAttribute('aria-busy', 'true');
         button.disabled = true;
-        
+
         try {
             // Send request to the server
             const response = await fetch(`/api/wallpaper/${action}`);
             const data = await response.json();
-            
+
             if (data.success) {
                 // Show success feedback
                 button.textContent = 'Success!';
@@ -139,71 +139,118 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+
+    // Batch TV commands (server-side batching)
+    async function sendTvBatch(command, count, options = {}) {
+        const body = { command, count, ...options };
+        const response = await fetch('/api/tv/batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        return await response.json();
+    }
+
+    // Open volume dialog and resolve with selected increment (5/10/15/20) or undefined if cancelled
+    function openVolumeDialog(direction) {
+        const dlg = document.getElementById('volume-dialog');
+        if (!dlg) return Promise.resolve(undefined);
+        return new Promise((resolve) => {
+            const onClick = (e) => {
+                const incBtn = e.target.closest('button[data-inc]');
+                const closeBtn = e.target.closest('[data-close]');
+                if (incBtn) {
+                    const val = parseInt(incBtn.getAttribute('data-inc'), 10);
+                    cleanup();
+                    dlg.close();
+                    resolve(val);
+                } else if (closeBtn) {
+                    cleanup();
+                    dlg.close();
+                    resolve(undefined);
+                }
+            };
+            const cleanup = () => {
+                dlg.removeEventListener('click', onClick);
+                document.removeEventListener('keydown', onKeyDown);
+            };
+            const onKeyDown = (e) => {
+                if (e.key === 'Escape') {
+                    cleanup();
+                    dlg.close();
+                    resolve(undefined);
+                }
+            };
+            dlg.addEventListener('click', onClick);
+            document.addEventListener('keydown', onKeyDown);
+            if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
+        });
+    }
+
     // Add event listeners for TV remote buttons
     const tvControls = document.querySelector('.tv-controls');
     if (tvControls) {
         tvControls.addEventListener('click', async (event) => {
             const button = event.target.closest('button[data-command]');
-            if (button) {
-                const command = button.dataset.command;
+            if (!button) return;
+            const command = button.dataset.command;
 
-                // Show loading state
-                button.setAttribute('aria-busy', 'true');
-                button.disabled = true;
-
+            // Volume buttons: show dialog with increment options, then batch-send
+            if (command === 'Volup' || command === 'Voldown') {
                 try {
-                    // Special handling for Photos button
-                    if (command === 'Photos') {
-                        // Store the original HTML content (the icon)
-                        const originalHTML = button.innerHTML;
-                        
-                        // Sequence: Home -> Wait -> Down -> Wait -> Down -> Enter
-                        button.innerHTML = '<span>Home...</span>';
-                        await sendTvCommand('Home');
-                        
-                        // Wait a moment (1.5 seconds)
-                        await new Promise(resolve => setTimeout(resolve, 1500));
-                        
-                        button.innerHTML = '<span>Down...</span>';
-                        await sendTvCommand('Down');
-                        
-                        // Wait a moment (500ms)
-                        await new Promise(resolve => setTimeout(resolve, 500));
-
-                        button.innerHTML = '<span>Down...</span>';
-                        await sendTvCommand('Down');
-
-                        // Wait a moment (500ms)
-                        await new Promise(resolve => setTimeout(resolve, 500));
-                        
-                        button.innerHTML = '<span>Enter...</span>';
-                        await sendTvCommand('Enter');
-                        
-                        // Show success feedback and restore original icon
-                        button.innerHTML = '<span>Done!</span>';
-                        setTimeout(() => {
-                            button.innerHTML = originalHTML;
-                        }, 1000);
+                    const count = await openVolumeDialog(command);
+                    if (!count) return; // cancelled
+                    button.setAttribute('aria-busy', 'true');
+                    button.disabled = true;
+                    const data = await sendTvBatch(command, count, { mode: 'parallel', concurrency: 3 });
+                    if (!data.success) {
+                        alert(`Error sending volume commands: ${data.message || 'Unknown error'}`);
                     } else {
-                        // Normal button handling
-                        const data = await sendTvCommand(command);
-                        
-                        if (data.success) {
-                            // Show success feedback
-                            await showButtonFeedback(button);
-                        } else {
-                            // Show error feedback
-                            alert(`Error sending command: ${data.message}`);
-                        }
+                        await showButtonFeedback(button, `Sent ${count}`);
                     }
-                } catch (error) {
-                    console.error('Error sending TV command:', error);
-                    alert('Error sending TV command. See console for details.');
+                } catch (e) {
+                    console.error('Volume batch error:', e);
+                    alert('Error sending volume commands. See console for details.');
                 } finally {
-                    // Reset button state
                     button.removeAttribute('aria-busy');
                     button.disabled = false;
                 }
+                return;
+            }
+
+            // Non-volume buttons: keep existing behavior
+            button.setAttribute('aria-busy', 'true');
+            button.disabled = true;
+            try {
+                if (command === 'Photos') {
+                    const originalHTML = button.innerHTML;
+                    button.innerHTML = '<span>Home...</span>';
+                    await sendTvCommand('Home');
+                    await new Promise(resolve => setTimeout(resolve, 1500));
+                    button.innerHTML = '<span>Down...</span>';
+                    await sendTvCommand('Down');
+                    await new Promise(resolve => setTimeout(resolve, 500));
+                    button.innerHTML = '<span>Down...</span>';
+                    await sendTvCommand('Down');
+                    await new Promise(resolve => setTimeout(resolve, 500));
+                    button.innerHTML = '<span>Enter...</span>';
+                    await sendTvCommand('Enter');
+                    button.innerHTML = '<span>Done!</span>';
+                    setTimeout(() => { button.innerHTML = originalHTML; }, 1000);
+                } else {
+                    const data = await sendTvCommand(command);
+                    if (data.success) {
+                        await showButtonFeedback(button);
+                    } else {
+                        alert(`Error sending command: ${data.message}`);
+                    }
+                }
+            } catch (error) {
+                console.error('Error sending TV command:', error);
+                alert('Error sending TV command. See console for details.');
+            } finally {
+                button.removeAttribute('aria-busy');
+                button.disabled = false;
             }
         });
     }

@@ -40,6 +40,65 @@ mqttClient.on('error', (err) => {
     console.error('MQTT connection error:', err);
 });
 
+
+// Valid TV commands and device IDs
+const validCommands = ["Onoff", "Settings", "Home", "Back", "Playpause", "Volup", "Voldown", "Mute", "Up", "Down", "Left", "Right", "Enter"];
+const hubDeviceId = "E4FDCBAD8606"; // Hub device ID
+const tvDeviceId = "02-202502250756-40638993"; // TV device ID from the API response
+
+// Normalize incoming command strings to canonical SwitchBot custom commands
+function normalizeCommand(input) {
+    if (!input) return null;
+    const s = String(input).trim();
+    const key = s.toLowerCase().replace(/\s|[_-]/g, '');
+    const map = {
+        onoff: 'Onoff', power: 'Onoff',
+        settings: 'Settings',
+        home: 'Home',
+        back: 'Back',
+        playpause: 'Playpause', 'play/pause': 'Playpause', play: 'Playpause', pause: 'Playpause',
+        volup: 'Volup', volumeup: 'Volup', 'vol+': 'Volup', 'volume+': 'Volup',
+        voldown: 'Voldown', volumedown: 'Voldown', 'vol-': 'Voldown', 'volume-': 'Voldown',
+        mute: 'Mute',
+        up: 'Up',
+        down: 'Down',
+        left: 'Left',
+        right: 'Right',
+        enter: 'Enter', ok: 'Enter', select: 'Enter'
+    };
+    return map[key] || null;
+}
+
+// Helper to send a single SwitchBot command
+async function sendSwitchBotCommand(command) {
+    const canonical = normalizeCommand(command);
+    if (!canonical || !validCommands.includes(canonical)) {
+        const err = new Error(`Invalid command: ${command}`);
+        err.status = 400;
+        throw err;
+    }
+    const { sign, t, nonce } = generateSwitchbotSignature();
+    const requestBody = {
+        command: canonical,
+        parameter: 'default',
+        commandType: 'customize'
+    };
+
+    const response = await axios({
+        method: 'POST',
+        url: `https://api.switch-bot.com/v1.1/devices/${tvDeviceId}/commands`,
+        headers: {
+            Authorization: switchbotToken,
+            sign,
+            nonce,
+            t: t.toString(),
+            'Content-Type': 'application/json'
+        },
+        data: requestBody
+    });
+    return response;
+}
+
 // Function to generate SwitchBot API signature
 function generateSwitchbotSignature() {
     const t = Date.now();
@@ -71,71 +130,139 @@ app.get('/api/wallpaper/previous', (req, res) => {
     res.json({ success: true, action: 'previous' });
 });
 
+// Batch multiple TV commands with optional concurrency (must be before /api/tv/:command)
+app.post('/api/tv/batch', async (req, res) => {
+    try {
+        const { command, count, mode = 'parallel', concurrency = 3 } = req.body || {};
+        const canonical = normalizeCommand(command);
+        if (!canonical || !validCommands.includes(canonical)) {
+            return res.status(400).json({ success: false, message: `Invalid command: ${command}` });
+        }
+        const total = Math.min(Math.max(parseInt(count, 10) || 1, 1), 50); // clamp 1..50
+        const limit = Math.max(1, Math.min(parseInt(concurrency, 10) || 3, 10));
+
+        const failures = [];
+        let successes = 0;
+
+        const runOne = async (index) => {
+            try {
+                await sendSwitchBotCommand(canonical);
+                successes++;
+            } catch (e) {
+                failures.push({ index, error: e.response?.data || e.message });
+            }
+        };
+
+        if (mode === 'sequential' || limit === 1) {
+            for (let i = 0; i < total; i++) {
+                // eslint-disable-next-line no-await-in-loop
+                await runOne(i);
+            }
+        } else {
+            let nextIndex = 0;
+            const worker = async () => {
+                while (true) {
+                    const i = nextIndex++;
+                    if (i >= total) break;
+                    // eslint-disable-next-line no-await-in-loop
+                    await runOne(i);
+                }
+            };
+            await Promise.all(Array.from({ length: Math.min(limit, total) }, () => worker()))
+        }
+
+        res.json({
+            success: failures.length === 0,
+            command: canonical,
+            requested: total,
+            successes,
+            failures: failures.slice(0, 10),
+            mode: mode === 'sequential' ? 'sequential' : 'parallel',
+            concurrency: limit
+        });
+    } catch (err) {
+        console.error('Batch endpoint error:', err);
+        res.status(500).json({ success: false, message: 'Internal server error', error: err.message });
+    }
+});
+
 // SwitchBot API endpoints
 app.post('/api/tv/:command', async (req, res) => {
     const { command } = req.params;
-    const validCommands = ["Onoff", "Settings", "Home", "Back", "Playpause", "Volup", "Voldown", "Mute", "Up", "Down", "Left", "Right", "Enter"];
-
-    if (!validCommands.includes(command)) {
-        return res.status(400).json({ success: false, message: 'Invalid command' });
-    }
-
-    // We'll use the device ID for the TV
-    const hubDeviceId = "E4FDCBAD8606"; // Hub device ID
-    const tvDeviceId = "02-202502250756-40638993"; // TV device ID from the API response
-    const { sign, t, nonce } = generateSwitchbotSignature();
-
-    console.log("Sending command:", command);
-    console.log("Hub Device ID:", hubDeviceId);
-    console.log("TV Device ID:", tvDeviceId);
-    console.log("Token:", switchbotToken ? "Token exists" : "Token is missing");
-    console.log("Secret:", switchbotSecret ? "Secret exists" : "Secret is missing");
-
-    const requestBody = {
-        "command": command,
-        "parameter": "default",
-        "commandType": "customize"
-    };
-    
-    console.log("Request body:", JSON.stringify(requestBody, null, 2));
-
     try {
-        // Send the command to the TV device
-        console.log(`Making request to: https://api.switch-bot.com/v1.1/devices/${tvDeviceId}/commands`);
-        
-        const response = await axios({
-            method: 'POST',
-            url: `https://api.switch-bot.com/v1.1/devices/${tvDeviceId}/commands`,
-            headers: {
-                "Authorization": switchbotToken,
-                "sign": sign,
-                "nonce": nonce,
-                "t": t.toString(),
-                'Content-Type': 'application/json',
-            },
-            data: requestBody
-        });
-
+        const response = await sendSwitchBotCommand(command);
         console.log("Response:", response.status, response.data);
         res.json({ success: true, message: `TV command '${command}' sent successfully`, data: response.data });
-
     } catch (error) {
         console.error("Error sending command to SwitchBot:", error);
         if (error.response) {
-            // The request was made and the server responded with a status code
-            // that falls out of the range of 2xx
-            res.status(error.response.status).json({ 
-                success: false, 
-                message: `Failed to send command '${command}'`, 
-                data: error.response.data 
+            res.status(error.response.status).json({
+                success: false,
+                message: `Failed to send command '${command}'`,
+                data: error.response.data
             });
         } else {
-            res.status(500).json({ 
-                success: false, 
-                message: 'Internal server error', 
-                error: error.message 
+            res.status(error.status || 500).json({
+                success: false,
+                message: error.message || 'Internal server error'
             });
         }
+    }
+});
+
+// Batch multiple TV commands with optional concurrency
+app.post('/api/tv/batch', async (req, res) => {
+    try {
+        const { command, count, mode = 'parallel', concurrency = 3 } = req.body || {};
+        const canonical = normalizeCommand(command);
+        if (!canonical || !validCommands.includes(canonical)) {
+            return res.status(400).json({ success: false, message: `Invalid command: ${command}` });
+        }
+        const total = Math.min(Math.max(parseInt(count, 10) || 1, 1), 50); // clamp 1..50
+        const limit = Math.max(1, Math.min(parseInt(concurrency, 10) || 3, 10));
+
+        const failures = [];
+        let successes = 0;
+
+        const runOne = async (index) => {
+            try {
+                await sendSwitchBotCommand(command);
+                successes++;
+            } catch (e) {
+                failures.push({ index, error: e.response?.data || e.message });
+            }
+        };
+
+        if (mode === 'sequential' || limit === 1) {
+            for (let i = 0; i < total; i++) {
+                // eslint-disable-next-line no-await-in-loop
+                await runOne(i);
+            }
+        } else {
+            let nextIndex = 0;
+            const worker = async () => {
+                while (true) {
+                    const i = nextIndex++;
+                    if (i >= total) break;
+                    // eslint-disable-next-line no-await-in-loop
+                    await runOne(i);
+                }
+            };
+            await Promise.all(Array.from({ length: Math.min(limit, total) }, () => worker()))
+        }
+
+        res.json({
+            success: failures.length === 0,
+            command,
+            requested: total,
+            successes,
+            failures: failures.slice(0, 10),
+            mode: mode === 'sequential' ? 'sequential' : 'parallel',
+            concurrency: limit
+        });
+    } catch (err) {
+        console.error('Batch endpoint error:', err);
+        res.status(500).json({ success: false, message: 'Internal server error', error: err.message });
     }
 });
 
