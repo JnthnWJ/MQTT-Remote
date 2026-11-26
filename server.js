@@ -2,6 +2,12 @@ const express = require('express');
 const mqtt = require('mqtt');
 const path = require('path');
 const axios = require('axios');
+const https = require('https');
+// Keep-Alive agent to reduce TLS/connection overhead across many calls
+const axiosSwitchBot = axios.create({
+    httpsAgent: new https.Agent({ keepAlive: true, keepAliveMsecs: 10000, maxSockets: 20 })
+});
+
 require('dotenv').config();
 const crypto = require('crypto');
 const { NodeSSH } = require('node-ssh');
@@ -84,7 +90,7 @@ async function sendSwitchBotCommand(command) {
         commandType: 'customize'
     };
 
-    const response = await axios({
+    const response = await axiosSwitchBot({
         method: 'POST',
         url: `https://api.switch-bot.com/v1.1/devices/${tvDeviceId}/commands`,
         headers: {
@@ -145,11 +151,25 @@ app.post('/api/tv/batch', async (req, res) => {
         let successes = 0;
 
         const runOne = async (index) => {
-            try {
-                await sendSwitchBotCommand(canonical);
-                successes++;
-            } catch (e) {
-                failures.push({ index, error: e.response?.data || e.message });
+            const maxRetries = 3;
+            const baseDelay = 300; // ms
+            for (let attempt = 0; attempt <= maxRetries; attempt++) {
+                try {
+                    await sendSwitchBotCommand(canonical);
+                    successes++;
+                    return;
+                } catch (e) {
+                    const status = e.response?.status;
+                    const retriable = status === 429 || status === 423 || status >= 500;
+                    if (!retriable || attempt === maxRetries) {
+                        failures.push({ index, attempt, status, error: e.response?.data || e.message });
+                        return;
+                    }
+                    // backoff with jitter
+                    const delay = baseDelay * Math.pow(2, attempt) + Math.floor(Math.random() * 150);
+                    // eslint-disable-next-line no-await-in-loop
+                    await new Promise(r => setTimeout(r, delay));
+                }
             }
         };
 

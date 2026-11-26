@@ -202,7 +202,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (!count) return; // cancelled
                     button.setAttribute('aria-busy', 'true');
                     button.disabled = true;
-                    const data = await sendTvBatch(command, count, { mode: 'parallel', concurrency: 3 });
+                    // Increase default concurrency; server will clamp if needed
+                    const data = await sendTvBatch(command, count, { mode: 'parallel', concurrency: 8 });
                     if (!data.success) {
                         alert(`Error sending volume commands: ${data.message || 'Unknown error'}`);
                     } else {
